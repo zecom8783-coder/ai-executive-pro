@@ -117276,6 +117276,15 @@ var SCHEMA = [
     size INTEGER NOT NULL,
     created_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS reminders (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    due_at TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -131567,6 +131576,64 @@ ${historyText}
     res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(artifact.filename)}"`);
     fs4.createReadStream(artifact.path).pipe(res);
   });
+  app.get("/api/reminders", requireUser, async (req, res) => {
+    const includeDone = req.query.done === "1";
+    const rows = includeDone ? await all("SELECT * FROM reminders WHERE user_id = ? ORDER BY due_at ASC LIMIT 200", [req.user.id]) : await all("SELECT * FROM reminders WHERE user_id = ? AND done = 0 ORDER BY due_at ASC LIMIT 200", [req.user.id]);
+    const nowIso = now();
+    res.json({
+      reminders: rows.map((row) => ({ ...row, done: Boolean(row.done), overdue: !row.done && row.due_at < nowIso })),
+      now: nowIso
+    });
+  });
+  app.post("/api/reminders", requireUser, async (req, res) => {
+    const title = String(req.body?.title || "").trim();
+    const dueAt = String(req.body?.due_at || "").trim();
+    if (title.length < 2) return res.status(400).json({ error: "invalid_title", message: "\u0627\u0643\u062A\u0628 \u0639\u0646\u0648\u0627\u0646 \u0627\u0644\u062A\u0646\u0628\u064A\u0647." });
+    const when = new Date(dueAt);
+    if (!dueAt || Number.isNaN(when.getTime())) return res.status(400).json({ error: "invalid_due", message: "\u0627\u0644\u062A\u0627\u0631\u064A\u062E \u063A\u064A\u0631 \u0635\u0627\u0644\u062D." });
+    const id = newId("rem");
+    const stamp = now();
+    await all("INSERT INTO reminders (id, user_id, title, due_at, done, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)", [
+      id,
+      req.user.id,
+      title.slice(0, 200),
+      when.toISOString(),
+      stamp,
+      stamp
+    ]);
+    await logAudit(req.user.id, "reminder.create", title.slice(0, 80));
+    const row = await one("SELECT * FROM reminders WHERE id = ?", [id]);
+    res.status(201).json({ reminder: { ...row, done: false, overdue: false } });
+  });
+  app.patch("/api/reminders/:id", requireUser, async (req, res) => {
+    const row = await one("SELECT * FROM reminders WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
+    if (!row) return res.status(404).json({ error: "not_found", message: "\u0627\u0644\u062A\u0646\u0628\u064A\u0647 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F." });
+    const patch = req.body || {};
+    if (patch.done === true || patch.done === false) {
+      await all("UPDATE reminders SET done = ?, updated_at = ? WHERE id = ?", [patch.done ? 1 : 0, now(), row.id]);
+      await logAudit(req.user.id, patch.done ? "reminder.done" : "reminder.reopen", row.id);
+    }
+    if (patch.snooze_minutes) {
+      const minutes = Math.max(1, Math.min(60 * 24 * 30, Number(patch.snooze_minutes) || 0));
+      const next = new Date(new Date(row.due_at).getTime() + minutes * 6e4).toISOString();
+      await all("UPDATE reminders SET due_at = ?, done = 0, updated_at = ? WHERE id = ?", [next, now(), row.id]);
+      await logAudit(req.user.id, "reminder.snooze", `${row.id}:${minutes}`);
+    }
+    if (patch.due_at) {
+      const when = new Date(patch.due_at);
+      if (Number.isNaN(when.getTime())) return res.status(400).json({ error: "invalid_due", message: "\u0627\u0644\u062A\u0627\u0631\u064A\u062E \u063A\u064A\u0631 \u0635\u0627\u0644\u062D." });
+      await all("UPDATE reminders SET due_at = ?, updated_at = ? WHERE id = ?", [when.toISOString(), now(), row.id]);
+    }
+    const updated = await one("SELECT * FROM reminders WHERE id = ?", [row.id]);
+    res.json({ reminder: { ...updated, done: Boolean(updated.done), overdue: !updated.done && updated.due_at < now() } });
+  });
+  app.delete("/api/reminders/:id", requireUser, async (req, res) => {
+    const row = await one("SELECT id FROM reminders WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
+    if (!row) return res.status(404).json({ error: "not_found" });
+    await all("DELETE FROM reminders WHERE id = ?", [row.id]);
+    await logAudit(req.user.id, "reminder.delete", row.id);
+    res.json({ ok: true });
+  });
   app.get("/api/dashboard", requireUser, async (req, res) => {
     const [counts] = await all(
       `SELECT
@@ -131575,8 +131642,10 @@ ${historyText}
         (SELECT COUNT(*) FROM tasks WHERE user_id = ? AND status IN ('queued','planning','running')) AS tasks_active,
         (SELECT COUNT(*) FROM tasks WHERE user_id = ? AND status = 'failed') AS tasks_failed,
         (SELECT COUNT(*) FROM artifacts WHERE user_id = ?) AS artifacts_total,
-        (SELECT COUNT(*) FROM conversations WHERE user_id = ?) AS conversations_total`,
-      [req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, req.user.id]
+        (SELECT COUNT(*) FROM conversations WHERE user_id = ?) AS conversations_total,
+        (SELECT COUNT(*) FROM reminders WHERE user_id = ? AND done = 0) AS reminders_open,
+        (SELECT COUNT(*) FROM reminders WHERE user_id = ? AND done = 0 AND due_at < ?) AS reminders_overdue`,
+      [req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, req.user.id, now()]
     );
     const recent = await all("SELECT id, title, status, agent, created_at FROM tasks WHERE user_id = ? ORDER BY created_at DESC LIMIT 8", [req.user.id]);
     const upcoming = await all(
@@ -131593,7 +131662,9 @@ ${historyText}
         tasks_active: Number(counts.tasks_active),
         tasks_failed: Number(counts.tasks_failed),
         artifacts_total: Number(counts.artifacts_total),
-        conversations_total: Number(counts.conversations_total)
+        conversations_total: Number(counts.conversations_total),
+        reminders_open: Number(counts.reminders_open),
+        reminders_overdue: Number(counts.reminders_overdue)
       },
       recent,
       upcoming,
