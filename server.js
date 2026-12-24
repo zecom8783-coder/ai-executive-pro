@@ -131075,6 +131075,29 @@ async function approveTask(taskId, userId) {
   executeTask(taskId).catch((err2) => console.error("execute failed", err2));
   return { task: await getTask(userId, taskId) };
 }
+var INDEPENDENT_TOOLS = /* @__PURE__ */ new Set(["write_project", "write_document", "research"]);
+var MAX_PARALLEL = 3;
+function groupSteps(steps) {
+  const waves = [];
+  let current = [];
+  for (const step of steps) {
+    if (INDEPENDENT_TOOLS.has(step.tool)) {
+      current.push(step);
+      if (current.length >= MAX_PARALLEL) {
+        waves.push(current);
+        current = [];
+      }
+    } else {
+      if (current.length) {
+        waves.push(current);
+        current = [];
+      }
+      waves.push([step]);
+    }
+  }
+  if (current.length) waves.push(current);
+  return waves;
+}
 async function executeTask(taskId) {
   const task = await one("SELECT * FROM tasks WHERE id = ?", [taskId]);
   if (!task) return;
@@ -131089,23 +131112,54 @@ async function executeTask(taskId) {
       await setTaskStatus(taskId, "failed", { error: "\u0644\u0627 \u062A\u0648\u062C\u062F \u062E\u0637\u0629 \u0644\u0647\u0630\u0647 \u0627\u0644\u0645\u0647\u0645\u0629" });
       return;
     }
+    const pending = [];
     for (const step of steps) {
       if (step.status === "done") {
         ctx.outputs.push({ title: step.title, output: step.output ? JSON.parse(step.output) : {} });
+      } else {
+        pending.push(step);
+      }
+    }
+    const runStep = async (step) => {
+      await all("UPDATE task_steps SET status = ?, updated_at = ? WHERE id = ?", ["running", now(), step.id]);
+      await logAudit(null, "step.start", `${taskId}:${step.id}`);
+      const executor = EXECUTORS[step.tool];
+      if (!executor) throw new Error("\u0623\u062F\u0627\u0629 \u063A\u064A\u0631 \u0645\u0639\u0631\u0648\u0641\u0629: " + step.tool);
+      const output = await executor(task, { id: step.id, title: step.title, tool: step.tool, input: step.input, agent: step.agent }, ctx);
+      await setStepStatus(step.id, "done", output);
+      await logAudit(null, "step.done", `${taskId}:${step.id}`);
+      return output;
+    };
+    for (const wave of groupSteps(pending)) {
+      if (wave.length === 1) {
+        const step = wave[0];
+        try {
+          const output = await runStep(step);
+          ctx.outputs.push({ title: step.title, output });
+        } catch (err2) {
+          const message = err2 instanceof LlmError ? err2.message : String(err2.message || err2);
+          await setStepStatus(step.id, "failed", { error: message });
+          await setTaskStatus(taskId, "failed", { error: message });
+          await finishMessage(task, `\u062A\u0639\u0630\u0631 \u0625\u0643\u0645\u0627\u0644 \u0627\u0644\u0645\u0647\u0645\u0629 \u0639\u0646\u062F \u062E\u0637\u0648\u0629 \xAB${step.title}\xBB: ${message}`);
+          return;
+        }
         continue;
       }
-      await all("UPDATE task_steps SET status = ?, updated_at = ? WHERE id = ?", ["running", now(), step.id]);
-      const executor = EXECUTORS[step.tool];
-      try {
-        if (!executor) throw new Error("\u0623\u062F\u0627\u0629 \u063A\u064A\u0631 \u0645\u0639\u0631\u0648\u0641\u0629: " + step.tool);
-        const output = await executor(task, { id: step.id, title: step.title, tool: step.tool, input: step.input, agent: step.agent }, ctx);
-        await setStepStatus(step.id, "done", output);
-        ctx.outputs.push({ title: step.title, output });
-      } catch (err2) {
-        const message = err2 instanceof LlmError ? err2.message : String(err2.message || err2);
-        await setStepStatus(step.id, "failed", { error: message });
+      const results = await Promise.allSettled(wave.map((step) => runStep(step)));
+      let failed = null;
+      results.forEach((result2, index) => {
+        const step = wave[index];
+        if (result2.status === "fulfilled") {
+          ctx.outputs.push({ title: step.title, output: result2.value });
+        } else {
+          failed = failed || { step, error: result2.reason };
+        }
+      });
+      if (failed) {
+        const message = failed.error instanceof LlmError ? failed.error.message : String(failed.error.message || failed.error);
+        await setStepStatus(failed.step.id, "failed", { error: message });
         await setTaskStatus(taskId, "failed", { error: message });
-        await finishMessage(task, `\u062A\u0639\u0630\u0631 \u0625\u0643\u0645\u0627\u0644 \u0627\u0644\u0645\u0647\u0645\u0629 \u0639\u0646\u062F \u062E\u0637\u0648\u0629 \xAB${step.title}\xBB: ${message}`);
+        await finishMessage(task, `\u062A\u0639\u0630\u0631 \u0625\u0643\u0645\u0627\u0644 \u0627\u0644\u0645\u0647\u0645\u0629 \u0639\u0646\u062F \u062E\u0637\u0648\u0629 \xAB${failed.step.title}\xBB: ${message}`);
         return;
       }
     }
@@ -131122,6 +131176,25 @@ async function executeTask(taskId) {
 }
 async function runTask(taskId, options = {}) {
   return planTask(taskId, { autoApprove: true, ...options });
+}
+async function resumeInterruptedTasks() {
+  const rows = await all("SELECT id, status FROM tasks WHERE status IN ('planning', 'running') ORDER BY created_at ASC LIMIT 25");
+  const resumed = [];
+  for (const row of rows) {
+    try {
+      if (row.status === "planning") {
+        planTask(row.id, { autoApprove: true }).catch((err2) => console.error("resume plan failed", err2));
+      } else {
+        await all("UPDATE task_steps SET status = 'pending', updated_at = ? WHERE task_id = ? AND status = 'running'", [now(), row.id]);
+        executeTask(row.id).catch((err2) => console.error("resume execute failed", err2));
+      }
+      resumed.push(row.id);
+      await logAudit(null, "task.resume", row.id);
+    } catch (err2) {
+      console.error("resume failed for", row.id, err2.message);
+    }
+  }
+  return resumed;
 }
 async function finishMessage(task, text) {
   if (!task.conversation_id) return;
@@ -131505,6 +131578,8 @@ ${historyText}
 var isMain = process.argv[1] && path4.resolve(process.argv[1]) === path4.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const app = await createApp();
+  const resumed = await resumeInterruptedTasks();
+  if (resumed.length) console.log(`resumed ${resumed.length} interrupted task(s)`);
   app.listen(PORT, () => {
     console.log(`AI EXECUTIVE PRO server on http://0.0.0.0:${PORT} (db: ${dbKind()})`);
   });
