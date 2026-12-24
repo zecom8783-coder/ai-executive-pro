@@ -131404,7 +131404,7 @@ ${historyText}
     const rows = await all("SELECT action, detail, created_at FROM audit_log WHERE user_id = ? ORDER BY created_at DESC LIMIT 50", [req.user.id]);
     res.json({ entries: rows });
   });
-  const distDir = process.env.WEB_DIST || path4.join(__dirname, "..", "..", "web", "dist");
+  const distDir = path4.resolve(process.env.WEB_DIST || path4.join(__dirname, "..", "..", "web", "dist"));
   if (fs4.existsSync(distDir)) {
     app.use(import_express.default.static(distDir, { maxAge: "1h", index: false }));
     app.get("*", (req, res, next) => {
