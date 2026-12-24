@@ -117312,6 +117312,13 @@ async function initDb(options = {}) {
     };
   }
   for (const stmt of SCHEMA) await impl.all(stmt);
+  const additions = ["ALTER TABLE artifacts ADD COLUMN agent TEXT"];
+  for (const stmt of additions) {
+    try {
+      await impl.all(stmt);
+    } catch (err2) {
+    }
+  }
   return impl;
 }
 function dbKind() {
@@ -130668,14 +130675,14 @@ async function logAudit(userId, action, detail) {
 
 // src/tasks.js
 var TOOLS = ["write_project", "write_document", "research", "review", "report"];
-async function registerArtifact(userId, taskId, filePath, filename) {
+async function registerArtifact(userId, taskId, filePath, filename, agent = null) {
   const stat = fs3.statSync(filePath);
   const id = newId("art");
   await all(
-    "INSERT INTO artifacts (id, task_id, user_id, filename, mime, path, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    [id, taskId, userId, filename, mimeFor(filename), filePath, stat.size, now()]
+    "INSERT INTO artifacts (id, task_id, user_id, filename, mime, path, size, created_at, agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [id, taskId, userId, filename, mimeFor(filename), filePath, stat.size, now(), agent]
   );
-  return { id, filename, size: stat.size, mime: mimeFor(filename) };
+  return { id, filename, size: stat.size, mime: mimeFor(filename), agent };
 }
 async function createTask({ user, prompt, title, conversationId = null, dueAt = null }) {
   const cleanPrompt = String(prompt || "").trim();
@@ -130694,7 +130701,7 @@ async function getTask(userId, taskId) {
   const task = await one("SELECT * FROM tasks WHERE id = ? AND user_id = ?", [taskId, userId]);
   if (!task) return null;
   const steps = await all("SELECT * FROM task_steps WHERE task_id = ? ORDER BY idx ASC", [taskId]);
-  const artifacts = await all("SELECT id, filename, mime, size, created_at FROM artifacts WHERE task_id = ? ORDER BY created_at ASC", [taskId]);
+  const artifacts = await all("SELECT id, filename, mime, size, created_at, agent FROM artifacts WHERE task_id = ? ORDER BY created_at ASC", [taskId]);
   return { ...task, plan: task.plan ? JSON.parse(task.plan) : null, steps, artifacts };
 }
 async function listTasks(userId, limit = 50) {
@@ -130849,7 +130856,7 @@ async function toolWriteProject(task, step, ctx) {
   const zipPath = path3.join(taskDir(task.id), "artifacts", `${task.id}-project.zip`);
   fs3.mkdirSync(path3.dirname(zipPath), { recursive: true });
   await zipDir(dir, zipPath);
-  const artifact = await registerArtifact(task.user_id, task.id, zipPath, "project.zip");
+  const artifact = await registerArtifact(task.user_id, task.id, zipPath, "project.zip", step.agent);
   ctx.artifacts.push(artifact);
   ctx.lastProject = { dir, files: written };
   return {
@@ -130914,7 +130921,7 @@ async function toolWriteDocument(task, step, ctx) {
     buffer = await buildDocx(title, sections);
   }
   const full = saveBuffer(task.id, filename, buffer);
-  const artifact = await registerArtifact(task.user_id, task.id, full, filename);
+  const artifact = await registerArtifact(task.user_id, task.id, full, filename, step.agent);
   ctx.artifacts.push(artifact);
   return {
     summary: `\u062A\u0645 \u0625\u0646\u0634\u0627\u0621 \u0645\u0644\u0641 ${filename}`,
@@ -131500,6 +131507,48 @@ ${historyText}
     } catch (err2) {
       res.status(400).json({ error: err2.code || "plan_failed", message: err2.code === "not_editable" ? "\u0644\u0627 \u064A\u0645\u0643\u0646 \u062A\u0639\u062F\u064A\u0644 \u0627\u0644\u062E\u0637\u0629 \u0628\u0639\u062F \u0628\u062F\u0621 \u0627\u0644\u062A\u0646\u0641\u064A\u0630." : "\u0627\u0644\u062E\u0637\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D\u0629." });
     }
+  });
+  app.get("/api/tasks/:id/report", requireUser, async (req, res) => {
+    const task = await getTask(req.user.id, req.params.id);
+    if (!task) return res.status(404).json({ error: "not_found", message: "\u0627\u0644\u0645\u0647\u0645\u0629 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F\u0629." });
+    const groups = /* @__PURE__ */ new Map();
+    const ensure = (agentId) => {
+      const agent = agentById(agentId);
+      if (!groups.has(agent.id)) {
+        groups.set(agent.id, { agent: agent.id, name: agent.name, name_en: agent.nameEn, icon: agent.icon, steps: [], files: [] });
+      }
+      return groups.get(agent.id);
+    };
+    for (const step of task.steps || []) {
+      let summary = "";
+      let error = null;
+      if (step.output) {
+        try {
+          const parsed = JSON.parse(step.output);
+          summary = parsed.summary || "";
+          error = parsed.error || null;
+        } catch {
+          summary = String(step.output).slice(0, 300);
+        }
+      }
+      ensure(step.agent).steps.push({ title: step.title, tool: step.tool, status: step.status, summary, error });
+    }
+    for (const artifact of task.artifacts || []) {
+      const owner = artifact.agent || (task.steps && task.steps[0] ? task.steps[0].agent : task.agent);
+      ensure(owner).files.push({ id: artifact.id, filename: artifact.filename, size: artifact.size });
+    }
+    const agents = Array.from(groups.values());
+    res.json({
+      task: { id: task.id, title: task.title, status: task.status, created_at: task.created_at, updated_at: task.updated_at },
+      agents,
+      totals: {
+        agents: agents.length,
+        steps: (task.steps || []).length,
+        done: (task.steps || []).filter((s) => s.status === "done").length,
+        failed: (task.steps || []).filter((s) => s.status === "failed").length,
+        files: (task.artifacts || []).length
+      }
+    });
   });
   app.delete("/api/tasks/:id", requireUser, async (req, res) => {
     const task = await one("SELECT id FROM tasks WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
