@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: ai-executive-pro
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: WEB_DIST
+        value: .
+      - key: DATABASE_URL
+        fromDatabase:
+          name: aiep-db
+          property: connectionString
+
+databases:
+  - name: aiep-db
+    plan: free
+    databaseName: aiep
+    user: aiep
