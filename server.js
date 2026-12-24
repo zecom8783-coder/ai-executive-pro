@@ -131003,19 +131003,19 @@ async function setTaskStatus(taskId, status, patch = {}) {
   params.push(taskId);
   await all(`UPDATE tasks SET ${fields.join(", ")} WHERE id = ?`, params);
 }
-async function runTask(taskId) {
+async function planTask(taskId, options = {}) {
   const task = await one("SELECT * FROM tasks WHERE id = ?", [taskId]);
   if (!task) return;
   const user = await one("SELECT * FROM users WHERE id = ?", [task.user_id]);
   if (!user) return;
   const apiKey = user.api_key_enc ? decryptSecret(user.api_key_enc) : null;
-  const ctx = { apiKey, provider: user.provider || "gemini", artifacts: [], outputs: [], lastProject: null };
+  const provider = user.provider || "gemini";
   try {
     await setTaskStatus(taskId, "planning");
     let plan;
     if (apiKey) {
       try {
-        plan = await llmPlan({ apiKey, provider: ctx.provider, prompt: task.prompt });
+        plan = await llmPlan({ apiKey, provider, prompt: task.prompt });
       } catch (err2) {
         console.warn("plan fallback:", err2.code || err2.message);
         plan = rulePlan(task.prompt);
@@ -131024,27 +131024,83 @@ async function runTask(taskId) {
       plan = rulePlan(task.prompt);
     }
     await all("UPDATE tasks SET plan = ? WHERE id = ?", [JSON.stringify(plan.steps), taskId]);
-    const steps = [];
-    for (let i2 = 0; i2 < plan.steps.length; i2 += 1) {
-      const step = plan.steps[i2];
-      const stepId = newId("stp");
-      await all(
-        "INSERT INTO task_steps (id, task_id, idx, agent, title, tool, input, output, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [stepId, taskId, i2, step.agent, step.title, step.tool, step.input, null, "pending", now(), now()]
-      );
-      steps.push({ id: stepId, ...step });
+    const existing = await all("SELECT id FROM task_steps WHERE task_id = ?", [taskId]);
+    if (!existing.length) {
+      for (let i2 = 0; i2 < plan.steps.length; i2 += 1) {
+        const step = plan.steps[i2];
+        await all(
+          "INSERT INTO task_steps (id, task_id, idx, agent, title, tool, input, output, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          [newId("stp"), taskId, i2, step.agent, step.title, step.tool, step.input, null, "pending", now(), now()]
+        );
+      }
     }
+    await setTaskStatus(taskId, "awaiting_approval");
+    if (options.autoApprove) return executeTask(taskId);
+    return true;
+  } catch (err2) {
+    await setTaskStatus(taskId, "failed", { error: String(err2.message || err2) });
+    await finishMessage(task, "\u062A\u0639\u0630\u0631 \u062A\u062C\u0647\u064A\u0632 \u062E\u0637\u0629 \u0627\u0644\u0645\u0647\u0645\u0629: " + String(err2.message || err2));
+    return false;
+  }
+}
+async function updatePlan(taskId, userId, steps) {
+  const task = await one("SELECT * FROM tasks WHERE id = ? AND user_id = ?", [taskId, userId]);
+  if (!task) return null;
+  if (task.status !== "awaiting_approval") throw Object.assign(new Error("not_editable"), { code: "not_editable" });
+  const clean2 = (Array.isArray(steps) ? steps : []).filter((s) => s && TOOLS.includes(s.tool)).slice(0, 6).map((s) => ({
+    agent: agentById(s.agent).id,
+    title: String(s.title || "\u062E\u0637\u0648\u0629").slice(0, 160),
+    tool: s.tool,
+    input: String(s.input || task.prompt)
+  }));
+  if (!clean2.length) throw Object.assign(new Error("empty_plan"), { code: "empty_plan" });
+  await all("DELETE FROM task_steps WHERE task_id = ?", [taskId]);
+  for (let i2 = 0; i2 < clean2.length; i2 += 1) {
+    const step = clean2[i2];
+    await all(
+      "INSERT INTO task_steps (id, task_id, idx, agent, title, tool, input, output, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [newId("stp"), taskId, i2, step.agent, step.title, step.tool, step.input, null, "pending", now(), now()]
+    );
+  }
+  await all("UPDATE tasks SET plan = ?, updated_at = ? WHERE id = ?", [JSON.stringify(clean2), now(), taskId]);
+  return getTask(userId, taskId);
+}
+async function approveTask(taskId, userId) {
+  const task = await one("SELECT * FROM tasks WHERE id = ? AND user_id = ?", [taskId, userId]);
+  if (!task) return { error: "not_found" };
+  if (task.status === "running" || task.status === "done") return { task: await getTask(userId, taskId), already: true };
+  if (task.status !== "awaiting_approval" && task.status !== "failed") return { error: "not_approvable" };
+  await all("UPDATE tasks SET error = NULL, updated_at = ? WHERE id = ?", [now(), taskId]);
+  await all("UPDATE task_steps SET status = 'pending', output = NULL WHERE task_id = ? AND status = 'failed'", [taskId]);
+  executeTask(taskId).catch((err2) => console.error("execute failed", err2));
+  return { task: await getTask(userId, taskId) };
+}
+async function executeTask(taskId) {
+  const task = await one("SELECT * FROM tasks WHERE id = ?", [taskId]);
+  if (!task) return;
+  const user = await one("SELECT * FROM users WHERE id = ?", [task.user_id]);
+  if (!user) return;
+  const apiKey = user.api_key_enc ? decryptSecret(user.api_key_enc) : null;
+  const ctx = { apiKey, provider: user.provider || "gemini", artifacts: [], outputs: [], lastProject: null };
+  try {
     await setTaskStatus(taskId, "running");
-    const outputs = [];
+    const steps = await all("SELECT * FROM task_steps WHERE task_id = ? ORDER BY idx ASC", [taskId]);
+    if (!steps.length) {
+      await setTaskStatus(taskId, "failed", { error: "\u0644\u0627 \u062A\u0648\u062C\u062F \u062E\u0637\u0629 \u0644\u0647\u0630\u0647 \u0627\u0644\u0645\u0647\u0645\u0629" });
+      return;
+    }
     for (const step of steps) {
+      if (step.status === "done") {
+        ctx.outputs.push({ title: step.title, output: step.output ? JSON.parse(step.output) : {} });
+        continue;
+      }
       await all("UPDATE task_steps SET status = ?, updated_at = ? WHERE id = ?", ["running", now(), step.id]);
       const executor = EXECUTORS[step.tool];
       try {
         if (!executor) throw new Error("\u0623\u062F\u0627\u0629 \u063A\u064A\u0631 \u0645\u0639\u0631\u0648\u0641\u0629: " + step.tool);
-        const output = await executor(task, step, ctx);
+        const output = await executor(task, { id: step.id, title: step.title, tool: step.tool, input: step.input, agent: step.agent }, ctx);
         await setStepStatus(step.id, "done", output);
         ctx.outputs.push({ title: step.title, output });
-        outputs.push({ title: step.title, output });
       } catch (err2) {
         const message = err2 instanceof LlmError ? err2.message : String(err2.message || err2);
         await setStepStatus(step.id, "failed", { error: message });
@@ -131053,17 +131109,19 @@ async function runTask(taskId) {
         return;
       }
     }
-    const summary = outputs.map((o) => `\u2022 ${o.title}: ${o.output.summary || ""}`).join("\n");
+    const summary = ctx.outputs.map((o) => `\u2022 ${o.title}: ${o.output && o.output.summary || ""}`).join("\n");
     const result = `${summary}${ctx.artifacts.length ? `
 
 \u0627\u0644\u0645\u0644\u0641\u0627\u062A \u0627\u0644\u062C\u0627\u0647\u0632\u0629: ${ctx.artifacts.map((a) => a.filename).join("\u060C ")}` : ""}`;
     await setTaskStatus(taskId, "done", { result });
     await finishMessage(task, result);
   } catch (err2) {
-    const message = String(err2.message || err2);
-    await setTaskStatus(taskId, "failed", { error: message });
-    await finishMessage(task, "\u062A\u0639\u0630\u0631 \u062A\u0646\u0641\u064A\u0630 \u0627\u0644\u0645\u0647\u0645\u0629: " + message);
+    await setTaskStatus(taskId, "failed", { error: String(err2.message || err2) });
+    await finishMessage(task, "\u062A\u0639\u0630\u0631 \u062A\u0646\u0641\u064A\u0630 \u0627\u0644\u0645\u0647\u0645\u0629: " + String(err2.message || err2));
   }
+}
+async function runTask(taskId, options = {}) {
+  return planTask(taskId, { autoApprove: true, ...options });
 }
 async function finishMessage(task, text) {
   if (!task.conversation_id) return;
@@ -131288,10 +131346,10 @@ ${historyText}
           const taskPrompt = action && action.prompt ? String(action.prompt) : content;
           const taskTitle = action && action.title ? String(action.title) : content.slice(0, 80);
           task = await createTask({ user: req.user, prompt: taskPrompt, title: taskTitle, conversationId: conversation.id });
-          runTask(task.id).catch((err2) => console.error("task failed", err2));
+          planTask(task.id).catch((err2) => console.error("plan failed", err2));
           reply = `${reply}
 
-\u0628\u062F\u0623\u062A \u0627\u0644\u0645\u0647\u0645\u0629 \xAB${task.title}\xBB \u0648\u0634\u063A\u0651\u0627\u0644\u0629 \u0627\u0644\u0622\u0646. \u062A\u0642\u062F\u0631 \u062A\u062A\u0627\u0628\u0639 \u0627\u0644\u062E\u0637\u0648\u0627\u062A \u0645\u0646 \u0634\u0627\u0634\u0629 \u0627\u0644\u0645\u0647\u0627\u0645.`;
+\u062C\u0647\u0632\u062A \u062E\u0637\u0629 \u0627\u0644\u0645\u0647\u0645\u0629 \xAB${task.title}\xBB. \u0631\u0627\u062C\u0639 \u0627\u0644\u062E\u0637\u0648\u0627\u062A \u0648\u0627\u0639\u062A\u0645\u062F\u0647\u0627 \u0645\u0646 \u0634\u0627\u0634\u0629 \u0627\u0644\u0645\u0647\u0627\u0645 \u0639\u0634\u0627\u0646 \u062A\u0628\u062F\u0623.`;
         }
         void model;
       } catch (err2) {
@@ -131338,7 +131396,11 @@ ${historyText}
     const { prompt, title, due_at, conversation_id } = req.body || {};
     try {
       const task = await createTask({ user: req.user, prompt, title, conversationId: conversation_id || null, dueAt: due_at || null });
-      runTask(task.id).catch((err2) => console.error("task failed", err2));
+      if (req.body && req.body.auto_approve === true) {
+        runTask(task.id).catch((err2) => console.error("task failed", err2));
+      } else {
+        planTask(task.id).catch((err2) => console.error("plan failed", err2));
+      }
       res.status(201).json({ task });
     } catch (err2) {
       res.status(400).json({ error: err2.code || "task_failed", message: "\u0627\u0643\u062A\u0628 \u0637\u0644\u0628\u0627\u064B \u0623\u0637\u0648\u0644 \u0645\u0646 3 \u0623\u062D\u0631\u0641." });
@@ -131348,6 +131410,23 @@ ${historyText}
     const task = await getTask(req.user.id, req.params.id);
     if (!task) return res.status(404).json({ error: "not_found", message: "\u0627\u0644\u0645\u0647\u0645\u0629 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F\u0629." });
     res.json({ task });
+  });
+  app.post("/api/tasks/:id/approve", requireUser, async (req, res) => {
+    const result = await approveTask(req.params.id, req.user.id);
+    if (result.error === "not_found") return res.status(404).json({ error: "not_found", message: "\u0627\u0644\u0645\u0647\u0645\u0629 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F\u0629." });
+    if (result.error === "not_approvable") return res.status(409).json({ error: "not_approvable", message: "\u0627\u0644\u0645\u0647\u0645\u0629 \u0641\u064A \u062D\u0627\u0644\u0629 \u0644\u0627 \u062A\u0633\u0645\u062D \u0628\u0627\u0644\u0627\u0639\u062A\u0645\u0627\u062F." });
+    await logAudit(req.user.id, "task.approve", req.params.id);
+    res.json({ task: result.task, already: Boolean(result.already) });
+  });
+  app.put("/api/tasks/:id/plan", requireUser, async (req, res) => {
+    try {
+      const task = await updatePlan(req.params.id, req.user.id, req.body && req.body.steps);
+      if (!task) return res.status(404).json({ error: "not_found", message: "\u0627\u0644\u0645\u0647\u0645\u0629 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F\u0629." });
+      await logAudit(req.user.id, "task.plan_edit", req.params.id);
+      res.json({ task });
+    } catch (err2) {
+      res.status(400).json({ error: err2.code || "plan_failed", message: err2.code === "not_editable" ? "\u0644\u0627 \u064A\u0645\u0643\u0646 \u062A\u0639\u062F\u064A\u0644 \u0627\u0644\u062E\u0637\u0629 \u0628\u0639\u062F \u0628\u062F\u0621 \u0627\u0644\u062A\u0646\u0641\u064A\u0630." : "\u0627\u0644\u062E\u0637\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D\u0629." });
+    }
   });
   app.delete("/api/tasks/:id", requireUser, async (req, res) => {
     const task = await one("SELECT id FROM tasks WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
