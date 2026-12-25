@@ -1,4 +1,4 @@
-import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);
+import { createRequire } from 'module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -117285,6 +117285,25 @@ var SCHEMA = [
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS scans (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    pdf_path TEXT,
+    pages_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS scan_pages (
+    id TEXT PRIMARY KEY,
+    scan_id TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
     user_id TEXT,
@@ -117638,6 +117657,52 @@ async function generate({ apiKey, provider = "gemini", system, prompt, json = fa
   if (!apiKey) throw new LlmError("no_key", "\u0644\u0627 \u064A\u0648\u062C\u062F \u0645\u0641\u062A\u0627\u062D \u0646\u0645\u0648\u0630\u062C \u0645\u062D\u0641\u0648\u0638 \u0644\u0647\u0630\u0627 \u0627\u0644\u062D\u0633\u0627\u0628", 400);
   if (provider === "openai") return callOpenAI({ apiKey, system, prompt, json, temperature });
   return callGemini({ apiKey, system, prompt, json, temperature });
+}
+async function vision({ apiKey, provider = "gemini", imageBase64, mime = "image/jpeg", prompt }) {
+  if (!apiKey) throw new LlmError("no_key", "\u0644\u0627 \u064A\u0648\u062C\u062F \u0645\u0641\u062A\u0627\u062D \u0646\u0645\u0648\u0630\u062C \u0645\u062D\u0641\u0648\u0638 \u0644\u0647\u0630\u0627 \u0627\u0644\u062D\u0633\u0627\u0628", 400);
+  if (!imageBase64) throw new LlmError("no_image", "\u0644\u0627 \u062A\u0648\u062C\u062F \u0635\u0648\u0631\u0629 \u0644\u0644\u0642\u0631\u0627\u0621\u0629", 400);
+  if (provider === "openai") {
+    const base = (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
+    const res2 = await fetch(base + "/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer " + apiKey },
+      body: JSON.stringify({
+        model: OPENAI_MODEL,
+        messages: [{ role: "user", content: [
+          { type: "text", text: prompt },
+          { type: "image_url", image_url: { url: `data:${mime};base64,${imageBase64}` } }
+        ] }]
+      })
+    });
+    const payload2 = await res2.json().catch(() => ({}));
+    if (!res2.ok) throw new LlmError("provider_error", "\u062E\u0637\u0623 \u0645\u0646 \u0645\u0632\u0648\u062F \u0627\u0644\u0646\u0645\u0648\u0630\u062C: " + (payload2?.error?.message || `HTTP ${res2.status}`), 502);
+    const text2 = clean(payload2?.choices?.[0]?.message?.content);
+    if (!text2) throw new LlmError("empty_response", "\u0644\u0645 \u064A\u0631\u062C\u0639 \u0627\u0644\u0646\u0645\u0648\u0630\u062C \u0646\u0635\u0627\u064B", 502);
+    return { text: text2, model: OPENAI_MODEL };
+  }
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [
+        { text: prompt },
+        { inline_data: { mime_type: mime, data: imageBase64 } }
+      ] }],
+      generationConfig: { temperature: 0, maxOutputTokens: 4096 }
+    })
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const detail = payload?.error?.message || `HTTP ${res.status}`;
+    if (res.status === 400 || res.status === 403) throw new LlmError("invalid_key", "\u0645\u0641\u062A\u0627\u062D Gemini \u0645\u0631\u0641\u0648\u0636: " + detail, 400);
+    if (res.status === 429) throw new LlmError("quota", "\u062D\u0635\u0629 \u0627\u0644\u0627\u0633\u062A\u062E\u062F\u0627\u0645 \u0639\u0644\u0649 \u0645\u0641\u062A\u0627\u062D Gemini \u0627\u0646\u062A\u0647\u062A \u0645\u0624\u0642\u062A\u0627\u064B: " + detail, 429);
+    throw new LlmError("provider_error", "\u062E\u0637\u0623 \u0645\u0646 \u0645\u0632\u0648\u062F \u0627\u0644\u0646\u0645\u0648\u0630\u062C: " + detail, 502);
+  }
+  const parts = payload?.candidates?.[0]?.content?.parts || [];
+  const text = parts.map((p) => p.text || "").join("").trim();
+  if (!text) throw new LlmError("empty_response", "\u0644\u0645 \u064A\u0631\u062C\u0639 \u0627\u0644\u0646\u0645\u0648\u0630\u062C \u0646\u0635\u0627\u064B", 502);
+  return { text, model: GEMINI_MODEL };
 }
 function parseJson(text) {
   const raw = clean(text);
@@ -131292,9 +131357,41 @@ async function finishMessage(task, text) {
   await all("UPDATE conversations SET updated_at = ? WHERE id = ?", [now(), task.conversation_id]);
 }
 
+// src/lib/scanPdf.js
+import PDFDocument2 from "pdfkit";
+var A4 = { width: 595.28, height: 841.89 };
+function buildScanPdf(pages, options = {}) {
+  if (!pages.length) throw new Error("\u0644\u0627 \u062A\u0648\u062C\u062F \u0635\u0641\u062D\u0627\u062A \u0641\u064A \u0627\u0644\u0645\u0633\u062D");
+  const doc = new PDFDocument2({ size: "A4", margin: 0, autoFirstPage: false, info: { Title: options.title || "Scan" } });
+  const chunks = [];
+  doc.on("data", (chunk) => chunks.push(chunk));
+  const finished = new Promise((resolve, reject) => {
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+  });
+  const margin = options.margin ?? 18;
+  const boxWidth = A4.width - margin * 2;
+  const boxHeight = A4.height - margin * 2;
+  pages.forEach((page, index) => {
+    doc.addPage({ size: "A4", margin: 0 });
+    doc.image(page.buffer, margin, margin, { fit: [boxWidth, boxHeight], align: "center", valign: "center" });
+    if (options.pageNumbers !== false) {
+      doc.fontSize(8).fillColor("#8a94a6").text(`${index + 1} / ${pages.length}`, margin, A4.height - 14, {
+        width: boxWidth,
+        align: "center"
+      });
+    }
+  });
+  doc.end();
+  return finished;
+}
+
 // src/index.js
 var __dirname2 = path5.dirname(fileURLToPath2(import.meta.url));
 var PORT = Number(process.env.PORT || 8080);
+function artifactsDir() {
+  return process.env.DATA_DIR || path5.join(process.cwd(), "data");
+}
 var ACTION_RE = /^\s*(اعمل|اعملي|أنشئ|انشئ|جهّز|جهز|اكتب لي|اكتبلي|سوّي|سوي|خطّط|خطط|نفّذ|نفذ|create|make|build|generate|write|plan)/i;
 var WORK_RE = /(موقع|تقرير|مستند|ملف|جدول|عرض سعر|خطة|حملة|إعلان|اعلان|بحث|website|report|document|spreadsheet|plan|campaign)/i;
 function isActionable(text) {
@@ -131697,6 +131794,152 @@ ${historyText}
     if (!row) return res.status(404).json({ error: "not_found" });
     await all("DELETE FROM reminders WHERE id = ?", [row.id]);
     await logAudit(req.user.id, "reminder.delete", row.id);
+    res.json({ ok: true });
+  });
+  app.get("/api/scans", requireUser, async (req, res) => {
+    const rows = await all("SELECT * FROM scans WHERE user_id = ? ORDER BY created_at DESC LIMIT 100", [req.user.id]);
+    res.json({ scans: rows });
+  });
+  app.post("/api/scans", requireUser, async (req, res) => {
+    const title = String(req.body?.title || "\u0645\u0633\u062D \u062C\u062F\u064A\u062F").slice(0, 120);
+    const id = newId("scn");
+    const stamp = now();
+    await all("INSERT INTO scans (id, user_id, title, status, pdf_path, pages_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)", [
+      id,
+      req.user.id,
+      title,
+      "collecting",
+      null,
+      stamp,
+      stamp
+    ]);
+    await logAudit(req.user.id, "scan.create", title);
+    res.status(201).json({ scan: { id, title, status: "collecting", pages_count: 0, created_at: stamp, updated_at: stamp } });
+  });
+  app.post("/api/scans/:id/pages", requireUser, async (req, res) => {
+    const scan = await one("SELECT * FROM scans WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
+    if (!scan) return res.status(404).json({ error: "not_found", message: "\u0627\u0644\u0645\u0633\u062D \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F." });
+    const base64 = String(req.body?.image_base64 || "");
+    const mime = String(req.body?.mime || "image/jpeg");
+    if (!base64) return res.status(400).json({ error: "no_image", message: "\u0627\u0644\u0635\u0648\u0631\u0629 \u0646\u0627\u0642\u0635\u0629." });
+    let buffer;
+    try {
+      buffer = Buffer.from(base64, "base64");
+    } catch {
+      return res.status(400).json({ error: "bad_image", message: "\u0627\u0644\u0635\u0648\u0631\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D\u0629." });
+    }
+    if (buffer.length < 500) return res.status(400).json({ error: "bad_image", message: "\u0627\u0644\u0635\u0648\u0631\u0629 \u0635\u063A\u064A\u0631\u0629 \u062C\u062F\u0627\u064B." });
+    if (buffer.length > 12 * 1024 * 1024) return res.status(413).json({ error: "too_large", message: "\u0627\u0644\u0635\u0648\u0631\u0629 \u0623\u0643\u0628\u0631 \u0645\u0646 12 \u0645\u064A\u062C\u0627\u0628\u0627\u064A\u062A." });
+    const ext = mime.includes("png") ? "png" : "jpg";
+    const dir = path5.join(artifactsDir(), "scans", scan.id);
+    fs5.mkdirSync(dir, { recursive: true });
+    const pages = await all("SELECT * FROM scan_pages WHERE scan_id = ? ORDER BY idx ASC", [scan.id]);
+    const idx = pages.length;
+    const filePath = path5.join(dir, `page-${String(idx + 1).padStart(2, "0")}.${ext}`);
+    fs5.writeFileSync(filePath, buffer);
+    const pageId = newId("pg");
+    await all("INSERT INTO scan_pages (id, scan_id, idx, path, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+      pageId,
+      scan.id,
+      idx,
+      filePath,
+      mime,
+      buffer.length,
+      now()
+    ]);
+    await all("UPDATE scans SET pages_count = ?, status = ?, updated_at = ? WHERE id = ?", [idx + 1, "collecting", now(), scan.id]);
+    res.status(201).json({ page: { id: pageId, idx, size: buffer.length, mime } });
+  });
+  app.post("/api/scans/:id/finish", requireUser, async (req, res) => {
+    const scan = await one("SELECT * FROM scans WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
+    if (!scan) return res.status(404).json({ error: "not_found", message: "\u0627\u0644\u0645\u0633\u062D \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F." });
+    const pages = await all("SELECT * FROM scan_pages WHERE scan_id = ? ORDER BY idx ASC", [scan.id]);
+    if (!pages.length) return res.status(400).json({ error: "no_pages", message: "\u0623\u0636\u0641 \u0635\u0641\u062D\u0629 \u0648\u0627\u062D\u062F\u0629 \u0639\u0644\u0649 \u0627\u0644\u0623\u0642\u0644." });
+    try {
+      const buffers = pages.map((page) => ({ buffer: fs5.readFileSync(page.path), mime: page.mime }));
+      const pdf = await buildScanPdf(buffers, { title: scan.title });
+      const dir = path5.join(artifactsDir(), "scans", scan.id);
+      fs5.mkdirSync(dir, { recursive: true });
+      const pdfPath = path5.join(dir, "scan.pdf");
+      fs5.writeFileSync(pdfPath, pdf);
+      await all("UPDATE scans SET pdf_path = ?, status = ?, pages_count = ?, updated_at = ? WHERE id = ?", [
+        pdfPath,
+        "ready",
+        pages.length,
+        now(),
+        scan.id
+      ]);
+      await logAudit(req.user.id, "scan.finish", `${scan.id}:${pages.length}`);
+      res.json({ scan: { ...scan, pdf_path: pdfPath, status: "ready", pages_count: pages.length }, bytes: pdf.length });
+    } catch (err2) {
+      res.status(500).json({ error: "pdf_failed", message: "\u062A\u0639\u0630\u0631 \u062A\u062C\u0647\u064A\u0632 \u0645\u0644\u0641 PDF: " + err2.message });
+    }
+  });
+  app.get("/api/scans/:id", requireUser, async (req, res) => {
+    const scan = await one("SELECT * FROM scans WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
+    if (!scan) return res.status(404).json({ error: "not_found", message: "\u0627\u0644\u0645\u0633\u062D \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F." });
+    const pages = await all("SELECT id, idx, mime, size, created_at FROM scan_pages WHERE scan_id = ? ORDER BY idx ASC", [scan.id]);
+    res.json({ scan, pages });
+  });
+  app.post("/api/scans/ocr", requireUser, async (req, res) => {
+    const base64 = String(req.body?.image_base64 || "");
+    const mime = String(req.body?.mime || "image/jpeg");
+    if (!base64) return res.status(400).json({ error: "no_image", message: "\u0627\u0644\u0635\u0648\u0631\u0629 \u0646\u0627\u0642\u0635\u0629." });
+    const apiKey = req.user.api_key_enc ? decryptSecret(req.user.api_key_enc) : null;
+    if (!apiKey) {
+      return res.status(400).json({ error: "no_key", message: "\u0642\u0631\u0627\u0621\u0629 \u0627\u0644\u0646\u0635 \u0645\u0646 \u0627\u0644\u0635\u0648\u0631 \u062A\u062D\u062A\u0627\u062C \u0645\u0641\u062A\u0627\u062D \u0646\u0645\u0648\u0630\u062C. \u0623\u0636\u0641 \u0645\u0641\u062A\u0627\u062D\u0643 \u0645\u0646 \u0627\u0644\u0625\u0639\u062F\u0627\u062F\u0627\u062A (Gemini \u0623\u0648 OpenAI)." });
+    }
+    try {
+      const result = await vision({
+        apiKey,
+        provider: req.user.provider || "gemini",
+        imageBase64: base64,
+        mime,
+        prompt: "\u0627\u0642\u0631\u0623 \u0643\u0644 \u0627\u0644\u0646\u0635 \u0627\u0644\u0638\u0627\u0647\u0631 \u0641\u064A \u0647\u0630\u0647 \u0627\u0644\u0635\u0648\u0631\u0629 \u0628\u062F\u0642\u0629 \u062A\u0627\u0645\u0629 \u0648\u062D\u0627\u0641\u0638 \u0639\u0644\u0649 \u062A\u0631\u062A\u064A\u0628 \u0627\u0644\u0623\u0633\u0637\u0631 \u0648\u0627\u0644\u0623\u0631\u0642\u0627\u0645 \u0648\u0627\u0644\u062A\u0648\u0627\u0631\u064A\u062E. \u0623\u0639\u062F \u0627\u0644\u0646\u0635 \u0641\u0642\u0637 \u0628\u062F\u0648\u0646 \u0623\u064A \u0634\u0631\u062D \u0623\u0648 \u062A\u0639\u0644\u064A\u0642. \u0625\u0630\u0627 \u0643\u0627\u0646\u062A \u0627\u0644\u0635\u0648\u0631\u0629 \u0628\u0644\u0627 \u0646\u0635 \u0623\u0639\u062F \u0633\u0637\u0631\u0627\u064B \u0641\u0627\u0631\u063A\u0627\u064B."
+      });
+      await logAudit(req.user.id, "scan.ocr", `${result.model}:${base64.length}`);
+      res.json({ text: result.text, model: result.model });
+    } catch (err2) {
+      if (err2 instanceof LlmError) return res.status(err2.status || 400).json({ error: err2.code, message: err2.message });
+      res.status(500).json({ error: "ocr_failed", message: err2.message });
+    }
+  });
+  app.get("/api/scans/:id/pdf", requireUser, async (req, res) => {
+    const scan = await one("SELECT * FROM scans WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
+    if (!scan || !scan.pdf_path) return res.status(404).json({ error: "not_found", message: "\u0645\u0644\u0641 \u0627\u0644\u0645\u0633\u062D \u063A\u064A\u0631 \u062C\u0627\u0647\u0632." });
+    if (!fs5.existsSync(scan.pdf_path)) return res.status(410).json({ error: "gone", message: "\u0627\u0644\u0645\u0644\u0641 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F \u0639\u0644\u0649 \u0627\u0644\u062E\u0627\u062F\u0645." });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `attachment; filename="scan-${scan.id}.pdf"`);
+    fs5.createReadStream(scan.pdf_path).pipe(res);
+  });
+  app.delete("/api/scans/:id/pages/:pageId", requireUser, async (req, res) => {
+    const scan = await one("SELECT * FROM scans WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
+    if (!scan) return res.status(404).json({ error: "not_found" });
+    const page = await one("SELECT * FROM scan_pages WHERE id = ? AND scan_id = ?", [req.params.pageId, scan.id]);
+    if (!page) return res.status(404).json({ error: "not_found" });
+    await all("DELETE FROM scan_pages WHERE id = ?", [page.id]);
+    try {
+      fs5.unlinkSync(page.path);
+    } catch {
+    }
+    const rest = await all("SELECT * FROM scan_pages WHERE scan_id = ? ORDER BY idx ASC", [scan.id]);
+    for (let i2 = 0; i2 < rest.length; i2 += 1) {
+      if (rest[i2].idx !== i2) await all("UPDATE scan_pages SET idx = ? WHERE id = ?", [i2, rest[i2].id]);
+    }
+    await all("UPDATE scans SET pages_count = ?, pdf_path = NULL, status = ?, updated_at = ? WHERE id = ?", [
+      rest.length,
+      "collecting",
+      now(),
+      scan.id
+    ]);
+    res.json({ ok: true, pages: rest.length });
+  });
+  app.delete("/api/scans/:id", requireUser, async (req, res) => {
+    const scan = await one("SELECT * FROM scans WHERE id = ? AND user_id = ?", [req.params.id, req.user.id]);
+    if (!scan) return res.status(404).json({ error: "not_found" });
+    await all("DELETE FROM scan_pages WHERE scan_id = ?", [scan.id]);
+    await all("DELETE FROM scans WHERE id = ?", [scan.id]);
+    await logAudit(req.user.id, "scan.delete", scan.id);
     res.json({ ok: true });
   });
   app.get("/api/dashboard", requireUser, async (req, res) => {
